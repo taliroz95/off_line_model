@@ -1,0 +1,1413 @@
+"""Comprehensive preprocessing pipeline for multimodal EEG data.
+
+Pipeline order (per file):
+    1)  Load one BIDS EDF run (+ JSON/TSV sidecars) into multimodal MNE Raw
+    2)  Assign channel names/types from sidecars
+    3)  Rename FP1/FP2/FPz -> Fp1/Fp2/Fpz
+    4)  Set standard_1020 montage
+    5)  Drop A1/A2 ear-reference channels
+    6)  Keep only one good ECG channel and one good GSR channel
+    7)  Filter continuous recording per modality
+    8)  Extract task-only data with ±2s padding around kept blocks
+    9)  Merge padded intervals that touch or overlap
+    10) Concatenate kept intervals into task-only Raw
+    11) Detect bad EEG channels on task-only data
+    12) Interpolate bad EEG channels
+    13) Apply average EEG reference
+    14) Create ICA-fitting EEG copy from task-only data
+    15) Fit ICA using expected-rank compromise
+    16) Detect ECG / EOG / muscle IC candidates
+    17) Mandatory manual ICA review
+    18) Apply ICA to task-only raw
+    19) Save outputs
+
+Preserves: stable channel layout, real channel names/types, bad-channel
+metadata, ICA solution.  Works on a COPY of raw data — source EDF files
+are never modified.
+"""
+
+import os
+import json
+import numpy as np
+import pandas as pd
+from pathlib import Path
+import mne
+from mne.preprocessing import ICA
+from pyprep.find_noisy_channels import NoisyChannels
+import matplotlib.pyplot as plt
+import warnings
+warnings.filterwarnings('ignore')
+
+# ============================================================================
+# CHANNEL DEFINITIONS (g.tec AcquisitionTaskDescription)
+# ============================================================================
+CHANNEL_LABELS_64 = [
+    'FP1', 'FPz', 'FP2', 'AF7', 'AF3', 'AF4', 'AF8', 'F7', 'F5', 'F3',
+    'F1', 'Fz', 'F2', 'F4', 'F6', 'F8', 'FT7', 'FC5', 'FC3', 'FC1',
+    'FCz', 'FC2', 'FC4', 'FC6', 'FT8', 'T7', 'C5', 'C3', 'C1', 'Cz',
+    'C2', 'C4', 'C6', 'T8', 'TP7', 'CP5', 'CP3', 'CP1', 'CPz', 'CP2',
+    'CP4', 'CP6', 'TP8', 'P7', 'P5', 'P3', 'P1', 'Pz', 'P2', 'P4',
+    'P6', 'P8', 'PO7', 'PO3', 'POz', 'PO4', 'PO8', 'O1', 'Oz', 'O2',
+    'F9', 'F10', 'A1', 'A2'
+]
+
+PHYSIO_CHANNELS = ['ECG1', 'ECG2', 'GSR1', 'GSR2', 'Respiration']
+
+ALL_CHANNELS = CHANNEL_LABELS_64 + PHYSIO_CHANNELS  # 69 total
+FS = 1200  # Sampling frequency in Hz
+
+# A1/A2 are auricular (ear-lobe) reference electrodes.  They have no scalp
+# position in the standard 10-20 montage, cannot be interpolated, and would
+# corrupt an average EEG reference.  They are loaded with the raw data for
+# full transparency, then dropped explicitly before the main pipeline.
+EAR_CHANNELS = ['A1', 'A2']
+
+# g.tec labels use uppercase "FP"; MNE standard_1020 uses lowercase "Fp".
+RENAME_TO_1020 = {'FP1': 'Fp1', 'FP2': 'Fp2', 'FPz': 'Fpz'}
+
+# FIR filter keyword arguments used throughout the pipeline (MNE defaults).
+FIR_KW = dict(method='fir', phase='zero', fir_window='hamming',
+              fir_design='firwin')
+
+
+# ============================================================================
+# BLOCK EXTRACTION HELPERS (BIDS events.tsv)
+# ============================================================================
+def load_events_df(events_tsv_path):
+    """Load events.tsv and return a DataFrame with normalized columns."""
+    events_df = pd.read_csv(events_tsv_path, sep='\t')
+    events_df.columns = [str(c).strip() for c in events_df.columns]
+    return events_df
+
+
+def _get_event_samples(events_df, sfreq):
+    """Return sample indices for events using sample column if present."""
+    cols_lower = {c.lower(): c for c in events_df.columns}
+    if 'sample' in cols_lower:
+        return events_df[cols_lower['sample']].astype(int).tolist()
+    if 'onset' not in cols_lower:
+        raise ValueError("events.tsv must contain either 'sample' or 'onset' column")
+    onsets = events_df[cols_lower['onset']].astype(float).tolist()
+    return [int(round(x * sfreq)) for x in onsets]
+
+
+def _get_task_from_stem(stem):
+    """Extract task name from a BIDS run stem (sub-*_ses-*_task-*_run-*_eeg)."""
+    if '_task-' not in stem:
+        return None
+    task_part = stem.split('_task-')[1]
+    return task_part.split('_')[0]
+
+
+def _normalize_trial_type(events_df, trial_col):
+    """Return normalized trial_type strings for matching."""
+    return events_df[trial_col].astype(str).str.strip().str.lower()
+
+
+def _infer_subject_number(subject_label):
+    """Infer integer subject number from labels like 'sub-001'."""
+    if not subject_label.startswith('sub-'):
+        raise ValueError(f"Unexpected subject label: {subject_label}")
+    num_str = subject_label.replace('sub-', '')
+    try:
+        return int(num_str)
+    except ValueError as exc:
+        raise ValueError(f"Could not parse subject number from {subject_label}") from exc
+
+
+def _get_task_spec(subject_num, task):
+    """Return task specs by subject number (subjects 1-3 vs 4+)."""
+    if task is None:
+        raise ValueError("Task is missing in BIDS stem")
+
+    is_early = subject_num <= 3
+    if task == 'nback':
+        return {
+            'n_blocks': 8,
+            'fix_per_block': 40,
+            'total_fix': 342,
+            'training_fix': 22,
+            'expected_block_markers': 16,
+            'color_version': None,
+        }
+    if task == 'switch':
+        return {
+            'n_blocks': 8,
+            'fix_per_block': 40,
+            'total_fix': 344,
+            'training_fix': 24,
+            'expected_block_markers': 16,
+            'color_version': None,
+        }
+    if task == 'rotation':
+        return {
+            'n_blocks': 8,
+            'fix_per_block': 12,
+            'total_fix': 97,
+            'training_fix': 1,
+            'expected_block_markers': 16,
+            'color_version': None,
+        }
+    if task == 'color':
+        if is_early:
+            return {
+                'n_blocks': 6,
+                'fix_per_block': 20,
+                'total_fix': 128,
+                'training_fix': 8,
+                'expected_block_markers': 12,
+                'color_version': 'color_6x20',
+            }
+        return {
+            'n_blocks': 8,
+            'fix_per_block': 16,
+            'total_fix': 136,
+            'training_fix': 8,
+            'expected_block_markers': 16,
+            'color_version': 'color_8x16',
+        }
+
+    raise ValueError(f"Unknown task: {task}")
+
+
+def _count_fixations_in_interval(trial_type_norm, samples, start, end):
+    """Count fixation events within inclusive interval [start, end]."""
+    in_range = (samples >= start) & (samples <= end)
+    return int(np.sum(in_range & (trial_type_norm == 'fixation')))
+
+
+def _last_task_event_before_sample(trial_type_norm, samples, cutoff, task_set):
+    """Return the last sample before cutoff with a task-related trial_type."""
+    idx = np.where((samples < cutoff) & (np.isin(trial_type_norm, list(task_set))))[0]
+    if idx.size == 0:
+        return None
+    return int(samples[idx[-1]])
+
+
+def _last_task_event_in_file(trial_type_norm, samples, task_set):
+    """Return the last sample in file with a task-related trial_type."""
+    idx = np.where(np.isin(trial_type_norm, list(task_set)))[0]
+    if idx.size == 0:
+        return None
+    return int(samples[idx[-1]])
+
+
+def build_keep_intervals(events_df, raw, subject, session, stem):
+    """Build keep intervals (sample indices) with special override for sub-001/ses-a."""
+    cols_lower = {c.lower(): c for c in events_df.columns}
+    if 'trial_type' not in cols_lower:
+        raise ValueError("events.tsv is missing required 'trial_type' column")
+
+    trial_col = cols_lower['trial_type']
+    sfreq = raw.info['sfreq']
+
+    trial_type_norm = _normalize_trial_type(events_df, trial_col).to_numpy()
+    samples = np.asarray(_get_event_samples(events_df, sfreq), dtype=int)
+    if samples.size != len(events_df):
+        raise ValueError("events.tsv sample count mismatch")
+
+    order = np.argsort(samples, kind='stable')
+    samples = samples[order]
+    trial_type_norm = trial_type_norm[order]
+
+    task = _get_task_from_stem(stem)
+    if task is None:
+        raise ValueError(f"Could not infer task from stem: {stem}")
+
+    task_event_set = {'fixation', 'stimulus', 'keypress'}
+
+    if subject == 'sub-001' and session == 'ses-a':
+        print("  Using special sub-001/ses-a fixation override for block extraction")
+        task_rules = {
+            'nback': {'training_fix': 22, 'n_blocks': 8, 'fix_per_block': 40, 'total_fix': 342},
+            'rotation': {'training_fix': 1, 'n_blocks': 8, 'fix_per_block': 12, 'total_fix': 97},
+            'color': {'training_fix': 8, 'n_blocks': 6, 'fix_per_block': 20, 'total_fix': 128},
+            'switch': {'training_fix': 24, 'n_blocks': 8, 'fix_per_block': 40, 'total_fix': 344},
+        }
+        if task not in task_rules:
+            raise ValueError(f"Unknown task for special override: {task}")
+
+        rule = task_rules[task]
+        fixation_samples = samples[trial_type_norm == 'fixation']
+        if len(fixation_samples) != rule['total_fix']:
+            raise ValueError(
+                f"Fixation count mismatch for {stem}: expected {rule['total_fix']}, "
+                f"found {len(fixation_samples)}"
+            )
+
+        real_samples = fixation_samples[rule['training_fix'] :]
+        expected_real = rule['n_blocks'] * rule['fix_per_block']
+        if len(real_samples) != expected_real:
+            raise ValueError(
+                f"Real fixation count mismatch for {stem}: expected {expected_real}, "
+                f"found {len(real_samples)}"
+            )
+
+        intervals = []
+        idx = 0
+        for block_idx in range(rule['n_blocks']):
+            block_samples = real_samples[idx : idx + rule['fix_per_block']]
+            if len(block_samples) != rule['fix_per_block']:
+                raise ValueError("Unexpected block sample count during fixation grouping")
+
+            start = int(block_samples[0])
+            last_fix = int(block_samples[-1])
+
+            block_markers_after = samples[(trial_type_norm == 'block') & (samples > last_fix)]
+            if block_idx < (rule['n_blocks'] - 1):
+                if block_markers_after.size == 0:
+                    raise ValueError(
+                        "Missing block marker after current block for sub-001/ses-a; "
+                        "cannot determine break start"
+                    )
+                break_start = int(block_markers_after[0])
+                end = _last_task_event_before_sample(trial_type_norm, samples, break_start, task_event_set)
+            else:
+                end = _last_task_event_in_file(trial_type_norm, samples, task_event_set)
+
+            if end is None:
+                raise ValueError("Could not find task-related end event for block interval")
+
+            if end <= start:
+                raise ValueError("Invalid block interval: end <= start")
+
+            fix_count = _count_fixations_in_interval(trial_type_norm, samples, start, end)
+            if fix_count != rule['fix_per_block']:
+                raise ValueError(
+                    f"Fixation count mismatch in block interval: expected {rule['fix_per_block']}, "
+                    f"found {fix_count}"
+                )
+
+            intervals.append((start, end))
+            idx += rule['fix_per_block']
+
+        return intervals, 'special_fixation', task, {
+            'n_blocks': rule['n_blocks'],
+            'fix_per_block': rule['fix_per_block'],
+            'total_fix': rule['total_fix'],
+            'training_fix': rule['training_fix'],
+            'color_version': 'color_6x20' if task == 'color' else None,
+        }
+
+    subject_num = _infer_subject_number(subject)
+    spec = _get_task_spec(subject_num, task)
+
+    total_fix = int(np.sum(trial_type_norm == 'fixation'))
+    if total_fix != spec['total_fix']:
+        raise ValueError(
+            f"Total fixation count mismatch for {stem}: expected {spec['total_fix']}, "
+            f"found {total_fix}"
+        )
+
+    block_samples = samples[trial_type_norm == 'block']
+    if block_samples.size != spec['expected_block_markers']:
+        raise ValueError(
+            f"Block marker count mismatch for {stem}: expected {spec['expected_block_markers']}, "
+            f"found {block_samples.size}"
+        )
+
+    if block_samples.size % 2 != 0:
+        raise ValueError("Block marker count must be even for pairing")
+
+    intervals = []
+    for i in range(0, block_samples.size, 2):
+        start = int(block_samples[i])
+        end = int(block_samples[i + 1])
+        if end <= start:
+            raise ValueError("Invalid block interval from markers: end <= start")
+
+        fix_count = _count_fixations_in_interval(trial_type_norm, samples, start, end)
+        if fix_count != spec['fix_per_block']:
+            raise ValueError(
+                f"Fixation count mismatch in block interval: expected {spec['fix_per_block']}, "
+                f"found {fix_count}"
+            )
+
+        intervals.append((start, end))
+
+    return intervals, 'block_to_block', task, spec
+
+
+def merge_intervals(intervals):
+    """Merge intervals if they touch or overlap (inclusive)."""
+    if not intervals:
+        return []
+    intervals = sorted(intervals, key=lambda x: x[0])
+    merged = [intervals[0]]
+    for start, end in intervals[1:]:
+        cur_start, cur_end = merged[-1]
+        if start <= cur_end + 1:
+            merged[-1] = (cur_start, max(cur_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def concatenate_intervals(raw, intervals):
+    """Crop and concatenate intervals from a Raw object."""
+    if not intervals:
+        raise ValueError("No intervals to concatenate")
+
+    sfreq = raw.info['sfreq']
+    raws = []
+    for start, end in intervals:
+        tmin = start / sfreq
+        tmax = end / sfreq
+        raws.append(raw.copy().crop(tmin=tmin, tmax=tmax, include_tmax=True))
+    return mne.concatenate_raws(raws)
+
+
+# ============================================================================
+# ECG/GSR SELECTION HELPERS
+# ============================================================================
+def _get_channels_by_type(raw, type_name):
+    """Return channel names matching a given MNE channel type."""
+    ch_types = raw.get_channel_types()
+    return [name for name, t in zip(raw.ch_names, ch_types) if t == type_name]
+
+
+def _score_ecg_channel(data, sfreq):
+    """Conservative ECG quality score: finite, non-flat, robust saturation, peak-like."""
+    if data.size < 10:
+        return -np.inf
+    if not np.isfinite(data).all():
+        return -np.inf
+    std = np.std(data)
+    if std == 0:
+        return -np.inf
+
+    data_min = np.min(data)
+    data_max = np.max(data)
+    data_range = data_max - data_min
+    if data_range == 0:
+        return -np.inf
+
+    sat_eps = 0.005 * data_range
+    sat_frac = np.mean((data >= data_max - sat_eps) | (data <= data_min + sat_eps))
+    diffs = np.diff(data)
+    plateau_eps = 0.001 * data_range
+    plateau_frac = np.mean(np.abs(diffs) <= plateau_eps) if diffs.size else 0.0
+    clip_penalty = 5.0 * (sat_frac + plateau_frac)
+
+    # Rough peak detectability after band-pass
+    thr = np.mean(data) + 2.5 * std
+    peaks = np.where((data[1:-1] > data[:-2]) & (data[1:-1] > data[2:]) & (data[1:-1] > thr))[0]
+    peak_rate = len(peaks) / (len(data) / sfreq)
+    peak_score = min(peak_rate, 5.0)
+
+    return std + peak_score - clip_penalty
+
+
+def _score_gsr_channel(data, sfreq):
+    """Conservative GSR quality score: finite, non-flat, slow dynamics, fewer jumps."""
+    if data.size < 10:
+        return -np.inf
+    if not np.isfinite(data).all():
+        return -np.inf
+    std = np.std(data)
+    if std == 0:
+        return -np.inf
+
+    diffs = np.diff(data)
+    jump_thr = 5.0 * np.std(diffs) if np.std(diffs) > 0 else 0.0
+    jump_frac = np.mean(np.abs(diffs) > jump_thr) if jump_thr > 0 else 0.0
+    jump_penalty = 5.0 * jump_frac
+
+    # Prefer slow dynamics: penalize excessive high-frequency content
+    roughness = np.mean(np.abs(diffs))
+    return std - roughness - jump_penalty
+
+
+def _trim_signal_edges(data, sfreq, trim_sec=10.0):
+    """Trim edge samples from a 1D signal; return (trimmed, trim_samp)."""
+    trim_samp = int(round(trim_sec * sfreq))
+    if trim_samp <= 0:
+        return np.asarray(data).copy(), 0
+    if data.size <= (2 * trim_samp):
+        return np.asarray(data).copy(), 0
+    return np.asarray(data)[trim_samp:-trim_samp].copy(), trim_samp
+
+
+def manual_confirm_channel_choice(modality, channel_names, kept_auto, scores, sfreq, signals):
+    """Interactive QC for two-channel selection; returns final kept channel."""
+    if len(channel_names) != 2:
+        raise ValueError("manual_confirm_channel_choice expects exactly two channels")
+
+    ch1, ch2 = channel_names
+    keep_set = {kept_auto}
+    drop_auto = ch2 if kept_auto == ch1 else ch1
+
+    try:
+        t = np.arange(signals[ch1].size) / float(sfreq)
+        fig, axes = plt.subplots(2, 1, sharex=True, sharey=True, figsize=(12, 6))
+        fig.suptitle(
+            f"{modality} channel QC — AUTO KEEP: {kept_auto} — trimmed filtered view\n"
+            "(first/last 10 s excluded when possible)"
+        )
+
+        axes[0].plot(t, signals[ch1], color='C0', linewidth=0.8)
+        axes[0].set_title(
+            f"{ch1} | score={scores[ch1]:.4f} | "
+            f"AUTO {'KEEP' if ch1 in keep_set else 'DROP'}"
+        )
+        axes[0].set_ylabel("Amplitude")
+
+        axes[1].plot(t, signals[ch2], color='C1', linewidth=0.8)
+        axes[1].set_title(
+            f"{ch2} | score={scores[ch2]:.4f} | "
+            f"AUTO {'KEEP' if ch2 in keep_set else 'DROP'}"
+        )
+        axes[1].set_xlabel("Time (s)")
+        axes[1].set_ylabel("Amplitude")
+
+        global_min = float(min(np.min(signals[ch1]), np.min(signals[ch2])))
+        global_max = float(max(np.max(signals[ch1]), np.max(signals[ch2])))
+        if global_min == global_max:
+            margin = 1.0
+        else:
+            margin = 0.05 * (global_max - global_min)
+        y_low = global_min - margin
+        y_high = global_max + margin
+        axes[0].set_ylim(y_low, y_high)
+        axes[1].set_ylim(y_low, y_high)
+
+        plt.tight_layout(rect=[0, 0.03, 1, 0.95])
+        plt.show(block=True)
+    except Exception as exc:
+        plt.close('all')
+        raise RuntimeError(
+            f"Mandatory {modality} channel QC plotting failed; aborting file. Details: {exc}"
+        ) from exc
+
+    while True:
+        accept = input(f"Accept automatic {modality} choice? [Y/n]: ").strip().lower()
+        if accept in ('', 'y', 'yes'):
+            kept_final = kept_auto
+            break
+        if accept in ('n', 'no'):
+            while True:
+                chosen = input(
+                    f"Which {modality} channel should be kept? ({ch1}/{ch2}): "
+                ).strip()
+                if chosen in channel_names:
+                    kept_final = chosen
+                    break
+                print(f"  Invalid choice. Enter exactly '{ch1}' or '{ch2}'.")
+            break
+        print("  Please enter Y/yes, N/no, or press Enter for yes.")
+
+    dropped_final = drop_auto if kept_final == kept_auto else kept_auto
+    print(f"  {modality} final kept: {kept_final}; dropped: {dropped_final}")
+    return kept_final
+
+
+def select_best_ecg_channel(raw):
+    """Keep only the best ECG channel based on conservative scoring."""
+    ecg_chs = _get_channels_by_type(raw, 'ecg')
+    if len(ecg_chs) <= 1:
+        kept = ecg_chs[0] if ecg_chs else None
+        print(f"  ECG kept: {kept if kept else 'none'}; dropped: []")
+        return kept, []
+
+    sfreq = raw.info['sfreq']
+    scores = {}
+    filtered_signals = {}
+    trim_failed = False
+    for ch in ecg_chs:
+        sig = raw.get_data(picks=[ch]).squeeze()
+        # Band-pass filter for ECG scoring only
+        sig_filt = mne.filter.filter_data(sig, sfreq, l_freq=0.5, h_freq=40.0, **FIR_KW)
+        sig_trim, trim_samp = _trim_signal_edges(sig_filt, sfreq, trim_sec=10.0)
+        if trim_samp == 0:
+            trim_failed = True
+        filtered_signals[ch] = sig_trim
+        scores[ch] = _score_ecg_channel(sig_trim, sfreq)
+
+    if trim_failed:
+        print("  Signal too short for 10 s edge trim; using full filtered signal for ECG scoring/QC.")
+
+    for ch in ecg_chs:
+        print(f"  ECG score {ch}: {scores[ch]:.4f}")
+
+    kept_auto = max(scores, key=scores.get)
+    kept = manual_confirm_channel_choice(
+        modality='ECG',
+        channel_names=ecg_chs,
+        kept_auto=kept_auto,
+        scores=scores,
+        sfreq=sfreq,
+        signals=filtered_signals,
+    )
+    dropped = [ch for ch in ecg_chs if ch != kept]
+    raw.drop_channels(dropped)
+    print(f"  ECG kept: {kept}; dropped: {dropped}")
+    return kept, dropped
+
+
+def select_best_gsr_channel(raw):
+    """Keep only the best GSR channel based on conservative scoring."""
+    gsr_chs = _get_channels_by_type(raw, 'gsr')
+    if len(gsr_chs) <= 1:
+        kept = gsr_chs[0] if gsr_chs else None
+        print(f"  GSR kept: {kept if kept else 'none'}; dropped: []")
+        return kept, []
+
+    sfreq = raw.info['sfreq']
+    scores = {}
+    filtered_signals = {}
+    trim_failed = False
+    for ch in gsr_chs:
+        sig = raw.get_data(picks=[ch]).squeeze()
+        sig_filt = mne.filter.filter_data(sig, sfreq, l_freq=None, h_freq=5.0, **FIR_KW)
+        sig_trim, trim_samp = _trim_signal_edges(sig_filt, sfreq, trim_sec=10.0)
+        if trim_samp == 0:
+            trim_failed = True
+        filtered_signals[ch] = sig_trim
+        scores[ch] = _score_gsr_channel(sig_trim, sfreq)
+
+    if trim_failed:
+        print("  Signal too short for 10 s edge trim; using full filtered signal for GSR scoring/QC.")
+
+    for ch in gsr_chs:
+        print(f"  GSR score {ch}: {scores[ch]:.4f}")
+
+    kept_auto = max(scores, key=scores.get)
+    kept = manual_confirm_channel_choice(
+        modality='GSR',
+        channel_names=gsr_chs,
+        kept_auto=kept_auto,
+        scores=scores,
+        sfreq=sfreq,
+        signals=filtered_signals,
+    )
+    dropped = [ch for ch in gsr_chs if ch != kept]
+    raw.drop_channels(dropped)
+    print(f"  GSR kept: {kept}; dropped: {dropped}")
+    return kept, dropped
+
+
+# ============================================================================
+# CONTINUOUS FILTERING (PRE-BLOCK EXTRACTION)
+# ============================================================================
+def filter_continuous_raw(raw):
+    """Apply modality-specific filters to continuous data before block extraction."""
+    eeg_chs = _get_channels_by_type(raw, 'eeg')
+    ecg_chs = _get_channels_by_type(raw, 'ecg')
+    gsr_chs = _get_channels_by_type(raw, 'gsr')
+    resp_chs = _get_channels_by_type(raw, 'resp')
+
+    if eeg_chs:
+        print("  EEG: 0.5-40 Hz band-pass (continuous)")
+        raw.filter(l_freq=0.5, h_freq=40.0, picks=eeg_chs, **FIR_KW)
+    if ecg_chs:
+        print("  ECG: 0.5-40 Hz band-pass (continuous)")
+        raw.filter(l_freq=0.5, h_freq=40.0, picks=ecg_chs, **FIR_KW)
+    if gsr_chs:
+        print("  GSR: DC-5 Hz low-pass (continuous)")
+        raw.filter(l_freq=None, h_freq=5.0, picks=gsr_chs, **FIR_KW)
+    if resp_chs:
+        print("  Respiration: DC-2 Hz low-pass (continuous)")
+        raw.filter(l_freq=None, h_freq=2.0, picks=resp_chs, **FIR_KW)
+
+
+# ============================================================================
+# 1. LOADING
+# ============================================================================
+def _map_bids_type_to_mne(bids_type):
+    """Map BIDS channel types to MNE channel types (case-insensitive)."""
+    t = str(bids_type).strip().upper()
+    if t == 'EEG' or t.startswith('EEG'):
+        return 'eeg'
+    if t in ('ECG', 'EKG') or 'ECG' in t or 'EKG' in t:
+        return 'ecg'
+    if t in ('GSR', 'EDA') or 'GSR' in t or 'EDA' in t:
+        return 'gsr'
+    if t in ('RESP', 'RESPIRATION', 'RSP') or 'RESP' in t:
+        return 'resp'
+    if t.startswith('EOG'):
+        return 'eog'
+    return 'misc'
+
+
+def _derive_bids_sidecars(edf_path):
+    """Return sidecar paths for one BIDS EEG EDF run."""
+    if not edf_path.name.endswith('_eeg.edf'):
+        raise ValueError(f"Expected BIDS EEG file ending with '_eeg.edf': {edf_path}")
+
+    stem = edf_path.name[:-len('_eeg.edf')]
+    eeg_json = edf_path.with_name(f"{stem}_eeg.json")
+    channels_tsv = edf_path.with_name(f"{stem}_channels.tsv")
+    events_tsv = edf_path.with_name(f"{stem}_events.tsv")
+    return stem, eeg_json, channels_tsv, events_tsv
+
+
+def load_multimodal_raw(edf_path):
+    """Load one BIDS EDF run + sidecars and return Raw, run metadata, events_df.
+
+    Channel types:
+        Taken from channels.tsv and mapped to MNE types.
+
+    Also validates sidecar existence, EDF/TSV consistency, expected multimodal
+    layout warnings, and JSON sampling frequency consistency.
+    """
+    edf_path = Path(edf_path)
+    stem, eeg_json_path, channels_tsv_path, events_tsv_path = _derive_bids_sidecars(edf_path)
+
+    missing = [p for p in (eeg_json_path, channels_tsv_path, events_tsv_path) if not p.exists()]
+    if missing:
+        raise ValueError(
+            "Missing required BIDS sidecar(s): "
+            + ", ".join([str(p) for p in missing])
+        )
+
+    raw = mne.io.read_raw_edf(str(edf_path), preload=True)
+    channels_df = pd.read_csv(channels_tsv_path, sep='\t')
+    events_df = load_events_df(events_tsv_path)
+    with open(eeg_json_path, 'r', encoding='utf-8') as f:
+        eeg_json = json.load(f)
+
+    print(f"  Loaded EDF: {edf_path.name}")
+    print(f"  Events rows: {len(events_df)}")
+
+    json_sfreq = eeg_json.get('SamplingFrequency', None)
+    if json_sfreq is not None:
+        try:
+            jsf = float(json_sfreq)
+            if abs(jsf - float(raw.info['sfreq'])) > 1e-6:
+                warnings.warn(
+                    f"SamplingFrequency mismatch for {edf_path.name}: "
+                    f"JSON={jsf}, EDF={raw.info['sfreq']}"
+                )
+                print(
+                    "  WARNING: SamplingFrequency mismatch "
+                    f"(JSON={jsf}, EDF={raw.info['sfreq']})"
+                )
+        except Exception:
+            warnings.warn(f"Could not parse SamplingFrequency from {eeg_json_path.name}")
+
+    # Channels.tsv validation and channel-name preference
+    channels_df.columns = [str(c).strip() for c in channels_df.columns]
+    cols_lower = {c.lower(): c for c in channels_df.columns}
+    if 'name' not in cols_lower:
+        raise ValueError(f"channels.tsv is missing required 'name' column: {channels_tsv_path}")
+    if 'type' not in cols_lower:
+        raise ValueError(f"channels.tsv is missing required 'type' column: {channels_tsv_path}")
+
+    name_col = cols_lower['name']
+    type_col = cols_lower['type']
+    status_col = cols_lower.get('status', None)
+
+    tsv_names = [str(x).strip() for x in channels_df[name_col].tolist()]
+    if len(tsv_names) != len(raw.ch_names):
+        warnings.warn(
+            f"EDF/TSV channel count mismatch for {edf_path.name}: "
+            f"EDF={len(raw.ch_names)}, channels.tsv={len(tsv_names)}"
+        )
+        print(
+            "  WARNING: EDF/TSV channel count mismatch "
+            f"(EDF={len(raw.ch_names)}, channels.tsv={len(tsv_names)})"
+        )
+
+    # Prefer channels.tsv names when one-to-one mapping by position is available.
+    if len(tsv_names) == len(raw.ch_names):
+        rename_map = {
+            old: new for old, new in zip(raw.ch_names, tsv_names)
+            if old != new and new
+        }
+        if rename_map:
+            raw.rename_channels(rename_map)
+            print(f"  Applied {len(rename_map)} channel rename(s) from channels.tsv")
+
+    # Set channel types from channels.tsv (case-insensitive robust mapping).
+    tsv_type_map = {}
+    for _, row in channels_df.iterrows():
+        ch_name = str(row[name_col]).strip()
+        ch_type = _map_bids_type_to_mne(row[type_col])
+        if ch_name:
+            tsv_type_map[ch_name] = ch_type
+
+    set_type_map = {ch: tsv_type_map[ch] for ch in raw.ch_names if ch in tsv_type_map}
+    if set_type_map:
+        raw.set_channel_types(set_type_map)
+
+    bids_marked_bad = []
+    if status_col is not None:
+        for _, row in channels_df.iterrows():
+            st = str(row[status_col]).strip().lower()
+            if st == 'bad':
+                ch = str(row[name_col]).strip()
+                if ch in raw.ch_names:
+                    bids_marked_bad.append(ch)
+
+    if bids_marked_bad:
+        print(f"  channels.tsv marked bad channels ({len(bids_marked_bad)}): {sorted(set(bids_marked_bad))}")
+
+    # Safety checks versus expected g.tec multimodal layout.
+    expected_upper = {x.upper() for x in ALL_CHANNELS}
+    actual_upper = {x.upper() for x in raw.ch_names}
+    missing_expected = [x for x in ALL_CHANNELS if x.upper() not in actual_upper]
+    unexpected = [x for x in raw.ch_names if x.upper() not in expected_upper]
+
+    if missing_expected:
+        print(f"  WARNING: expected channels missing ({len(missing_expected)}): {missing_expected}")
+    if unexpected:
+        print(f"  WARNING: unexpected channels present ({len(unexpected)}): {unexpected}")
+
+    matched_expected = len(actual_upper.intersection(expected_upper))
+    n_eeg = len(mne.pick_types(raw.info, eeg=True, exclude=[]))
+    if matched_expected < 55 or len(raw.ch_names) < 60 or n_eeg < 50:
+        raise ValueError(
+            "Severe channel-layout mismatch; preprocessing may be unreliable. "
+            f"matched_expected={matched_expected}, total_channels={len(raw.ch_names)}, "
+            f"eeg_channels={n_eeg}. File: {edf_path.name}"
+        )
+
+    return raw, {
+        'source_run': edf_path.name,
+        'stem': stem,
+        'events_count': int(len(events_df)),
+        'bids_marked_bad': sorted(set(bids_marked_bad)),
+    }, events_df
+
+
+# ============================================================================
+# 2-3. MONTAGE
+# ============================================================================
+def set_eeg_montage(raw):
+    """Rename frontopolar channels and assign a standard 10-20 montage.
+
+    FP1 -> Fp1, FP2 -> Fp2, FPz -> Fpz  (MNE naming convention).
+    Channels absent from the montage are silently skipped (on_missing='ignore').
+    Only EEG channels receive electrode positions.
+    """
+    rename_map = {old: new for old, new in RENAME_TO_1020.items()
+                  if old in raw.ch_names}
+    if rename_map:
+        raw.rename_channels(rename_map)
+        print(f"  Renamed channels: {rename_map}")
+
+    montage = mne.channels.make_standard_montage('standard_1020')
+    raw.set_montage(montage, on_missing='ignore')
+
+    eeg_picks = mne.pick_types(raw.info, eeg=True, exclude=[])
+    eeg_names = [raw.ch_names[i] for i in eeg_picks]
+    matched = [ch for ch in eeg_names if ch in montage.ch_names]
+    unmatched = [ch for ch in eeg_names if ch not in montage.ch_names]
+    print(f"  Montage: {len(matched)}/{len(eeg_names)} EEG channels have positions")
+    if unmatched:
+        print(f"  Without positions: {unmatched}")
+
+
+# ============================================================================
+# 4. DROP EAR REFERENCES
+# ============================================================================
+def drop_ear_channels(raw):
+    """Drop A1/A2 ear-reference channels from the Raw object.
+
+    A1/A2 have no scalp position in standard_1020, cannot be interpolated,
+    and would corrupt the average EEG reference.  They are dropped *after*
+    loading and montage assignment so the raw initially contains all 69
+    recorded channels for full transparency.
+    """
+    to_drop = [ch for ch in EAR_CHANNELS if ch in raw.ch_names]
+    if to_drop:
+        raw.drop_channels(to_drop)
+        print(f"  Dropped ear-reference channels: {to_drop}")
+    else:
+        print("  A1/A2 not present — nothing to drop")
+
+
+# ============================================================================
+# 5. BAD CHANNEL DETECTION
+# ============================================================================
+def detect_bad_eeg_channels(raw, pre_marked_bad=None):
+    """Detect bad EEG channels with pyprep and MARK them in raw.info['bads'].
+
+    A temporary 0.5-40 Hz filtered EEG-only copy is used for reliable
+    detection.  The main raw data is NOT modified and bad channels are NOT
+    removed — they remain in the data matrix at their original positions.
+
+    Any pre-marked bad channels (for example from BIDS channels.tsv status)
+    are combined with pyprep detections.
+
+    Returns the sorted combined list of bad EEG channel names.
+    """
+    print("  Running pyprep bad-channel detection...")
+    eeg_names = set(raw.copy().pick('eeg').ch_names)
+    pre_marked_bad = pre_marked_bad or []
+    pre_marked_eeg_bad = sorted([ch for ch in pre_marked_bad if ch in eeg_names])
+
+    raw_det = raw.copy().pick('eeg')
+    raw_det.info['bads'] = list(pre_marked_eeg_bad)
+    raw_det.filter(l_freq=0.5, h_freq=40.0, **FIR_KW)
+
+    nc = NoisyChannels(raw_det)
+    nc.find_bad_by_nan_flat()
+    nc.find_bad_by_deviation()
+    nc.find_bad_by_correlation()
+
+    auto_bad_chs = sorted(set(
+        list(nc.bad_by_nan_flat)
+        + list(nc.bad_by_deviation)
+        + list(nc.bad_by_correlation)
+    ))
+
+    bad_chs = sorted(set(auto_bad_chs + pre_marked_eeg_bad))
+    raw.info['bads'] = bad_chs
+    if pre_marked_eeg_bad:
+        print(f"  Included {len(pre_marked_eeg_bad)} EEG bad channel(s) from channels.tsv: {pre_marked_eeg_bad}")
+    if bad_chs:
+        print(f"  Marked {len(bad_chs)} bad EEG channel(s): {bad_chs}")
+    else:
+        print("  No bad EEG channels detected")
+    return bad_chs
+
+
+# ============================================================================
+# 6-9. ICA PIPELINE
+# ============================================================================
+def prompt_manual_ica_exclude(candidate_inds, n_components):
+    """Prompt user for final ICA exclusions and validate robustly.
+
+    Parameters
+    ----------
+    candidate_inds : list[int]
+        Auto-detected candidate component indices.
+    n_components : int
+        Number of fitted ICA components.
+
+    Returns
+    -------
+    list[int]
+        Sorted unique component indices selected by the user.
+    """
+    print("\n  ICA candidate summary:")
+    if candidate_inds:
+        print(f"  Auto-detected candidate ICs: {candidate_inds}")
+    else:
+        print("  No auto-detected candidates")
+    print(f"  Valid IC index range: 0 to {n_components - 1}")
+
+    while True:
+        user_text = input(
+            "Enter ICA components to exclude for this file "
+            "(comma-separated), or press Enter for none: "
+        ).strip()
+
+        if user_text == '':
+            return []
+
+        tokens = [tok.strip() for tok in user_text.split(',') if tok.strip()]
+        if not tokens:
+            return []
+
+        try:
+            parsed = [int(tok) for tok in tokens]
+        except ValueError:
+            print("  Invalid input: use integers separated by commas (e.g., 0, 2, 5)")
+            continue
+
+        out_of_range = [idx for idx in parsed if idx < 0 or idx >= n_components]
+        if out_of_range:
+            print(f"  Invalid IC indices (out of range): {sorted(set(out_of_range))}")
+            continue
+
+        return sorted(set(parsed))
+
+
+def run_ica_pipeline(raw, original_bad_eeg, retained_ecg):
+    """Fit ICA, auto-detect artefacts, manually review, then apply ICA.
+
+    This function assumes bad-channel interpolation and average EEG
+    re-referencing were already applied to `raw` before it is called.
+
+    a) Copy raw, high-pass EEG at 1 Hz for ICA fitting.
+    b) Fit ICA on interpolated+rereferenced EEG channels.
+    c) Detect ECG artefact components (if ECG channels exist).
+    d) Detect EOG artefact components via virtual EOG from frontal EEG.
+    e) Detect muscle artefact components.
+    f) Open interactive ICA inspection plots locally.
+    g) Prompt for final manual exclusions and set ica.exclude.
+    h) Apply ICA to the main raw (EEG channels only; non-EEG untouched).
+
+    Returns the fitted ICA object with ica.exclude set.
+    """
+    # ---- a) ICA-fitting copy: 1 Hz high-pass on EEG only ----
+    print("  Creating ICA-fitting copy (1 Hz high-pass on EEG)...")
+    raw_ica = raw.copy()
+    raw_ica.filter(l_freq=1.0, h_freq=None, picks='eeg', **FIR_KW)
+
+    # ICA is intentionally after interpolation; do not exclude previously bad
+    # channels from fitting once they have been interpolated.
+    raw_ica.info['bads'] = []
+
+    n_eeg_after_drop = len(_get_channels_by_type(raw_ica, 'eeg'))
+    n_interpolated = len(original_bad_eeg)
+    expected_rank = n_eeg_after_drop - 1 - n_interpolated
+    expected_rank = max(1, min(expected_rank, n_eeg_after_drop))
+
+    raw_rank = raw_ica.copy().pick('eeg')
+    rank_dict = mne.compute_rank(raw_rank)
+    computed_rank_val = rank_dict.get('eeg', None)
+    print(f"  ICA expected_rank: {expected_rank}")
+    print(f"  ICA computed_rank: {computed_rank_val}")
+    if computed_rank_val is not None and computed_rank_val != expected_rank:
+        print(
+            "  WARNING: expected_rank differs from computed_rank; "
+            "using expected_rank by design"
+        )
+
+    # Use expected_rank as n_components per compromise; clamp for safety.
+    n_components = expected_rank
+    print(
+        f"  Fitting ICA with n_components={n_components} "
+        f"on {n_eeg_after_drop} EEG channels (task-only, interpolated + average-referenced)"
+    )
+    ica = ICA(n_components=n_components, random_state=42, method='fastica')
+    ica.fit(raw_ica, picks='eeg')
+
+    def _print_top_scores(label, inds, scores, top_n=5):
+        if scores is None:
+            print(f"    {label}: no scores returned")
+            return
+        score_arr = np.asarray(scores, dtype=float).ravel()
+        if score_arr.size == 0:
+            print(f"    {label}: empty scores")
+            return
+
+        top_idx = np.argsort(np.abs(score_arr))[::-1][:top_n]
+        top_pairs = [
+            (int(i), float(score_arr[i])) for i in top_idx
+            if np.isfinite(score_arr[i])
+        ]
+        print(f"    {label} candidates: {inds if inds else []}")
+        if top_pairs:
+            top_txt = ", ".join([f"IC {i}: {s:.4f}" for i, s in top_pairs])
+            print(f"    {label} top |score| components: {top_txt}")
+        else:
+            print(f"    {label} top |score| components: none")
+
+    # ---- c) Detect ECG artefact components ----
+    ecg_inds = []
+    ecg_scores = None
+    ecg_chs = _get_channels_by_type(raw_ica, 'ecg')
+    if retained_ecg and retained_ecg in ecg_chs:
+        ecg_chs = [retained_ecg]
+
+    if ecg_chs:
+        try:
+            ecg_inds, ecg_scores = ica.find_bads_ecg(raw_ica, ch_name=ecg_chs[0])
+            ecg_inds = sorted(set(int(i) for i in ecg_inds))
+        except Exception as exc:
+            print(f"  Warning: ECG artefact detection failed — {exc}")
+    else:
+        print("  No ECG channel found for ECG IC auto-detection")
+
+    # ---- d) Detect EOG artefact components ----
+    eog_inds = []
+    eog_scores = None
+    # Frontal channel names after FP -> Fp rename
+    frontal = ['Fp1', 'Fpz', 'Fp2']
+    original_bad_set = set(original_bad_eeg)
+    preferred = [
+        ch for ch in frontal
+        if ch in raw_ica.ch_names and ch not in original_bad_set
+    ]
+    fallback = [ch for ch in frontal if ch in raw_ica.ch_names]
+
+    if len(preferred) >= 2:
+        # Build virtual EOG as the mean of available frontal channels
+        frontal_data = raw_ica.get_data(picks=preferred)
+        veog = frontal_data.mean(axis=0, keepdims=True)
+        eog_info = mne.create_info(['Virtual_EOG'], sfreq=raw_ica.info['sfreq'],
+                                   ch_types=['eog'])
+        eog_raw = mne.io.RawArray(veog, eog_info)
+        raw_eog = raw_ica.copy()
+        raw_eog.add_channels([eog_raw], force_update_info=True)
+        try:
+            eog_inds, eog_scores = ica.find_bads_eog(raw_eog, ch_name='Virtual_EOG')
+            eog_inds = sorted(set(int(i) for i in eog_inds))
+            print(f"  EOG detection used virtual EOG from frontal channels: {preferred}")
+        except Exception as exc:
+            print(f"  Warning: EOG artefact detection failed — {exc}")
+    elif len(preferred) == 1:
+        try:
+            eog_inds, eog_scores = ica.find_bads_eog(raw_ica, ch_name=preferred[0])
+            eog_inds = sorted(set(int(i) for i in eog_inds))
+            print(f"  EOG detection used single frontal channel: {preferred[0]}")
+        except Exception as exc:
+            print(f"  Warning: EOG artefact detection failed — {exc}")
+    elif len(fallback) >= 2:
+        print(
+            "  Warning: using fallback frontal channels (including interpolated) "
+            "for EOG detection"
+        )
+        frontal_data = raw_ica.get_data(picks=fallback)
+        veog = frontal_data.mean(axis=0, keepdims=True)
+        eog_info = mne.create_info(['Virtual_EOG'], sfreq=raw_ica.info['sfreq'],
+                                   ch_types=['eog'])
+        eog_raw = mne.io.RawArray(veog, eog_info)
+        raw_eog = raw_ica.copy()
+        raw_eog.add_channels([eog_raw], force_update_info=True)
+        try:
+            eog_inds, eog_scores = ica.find_bads_eog(raw_eog, ch_name='Virtual_EOG')
+            eog_inds = sorted(set(int(i) for i in eog_inds))
+            print(f"  EOG detection used fallback virtual EOG from: {fallback}")
+        except Exception as exc:
+            print(f"  Warning: EOG artefact detection failed — {exc}")
+    elif len(fallback) == 1:
+        print(
+            "  Warning: using fallback frontal channel (including interpolated) "
+            "for EOG detection"
+        )
+        try:
+            eog_inds, eog_scores = ica.find_bads_eog(raw_ica, ch_name=fallback[0])
+            eog_inds = sorted(set(int(i) for i in eog_inds))
+            print(f"  EOG detection used fallback single frontal channel: {fallback[0]}")
+        except Exception as exc:
+            print(f"  Warning: EOG artefact detection failed — {exc}")
+    else:
+        print("  Warning: no usable frontal channels for EOG detection")
+
+    # ---- e) Detect muscle artefact components ----
+    muscle_inds = []
+    muscle_scores = None
+    try:
+        muscle_inds, muscle_scores = ica.find_bads_muscle(raw_ica)
+        muscle_inds = sorted(set(int(i) for i in muscle_inds))
+    except Exception as exc:
+        print(f"  Warning: muscle artefact detection failed — {exc}")
+
+    # ---- f) Combine candidates and print clearly ----
+    candidate_inds = sorted(set(ecg_inds + eog_inds + muscle_inds))
+    print("\n  Auto-detected ICA candidate components:")
+    print(f"    ECG candidate ICs:     {ecg_inds if ecg_inds else []}")
+    print(f"    EOG candidate ICs:     {eog_inds if eog_inds else []}")
+    print(f"    Muscle candidate ICs:  {muscle_inds if muscle_inds else []}")
+    print(f"    Combined candidate ICs:{candidate_inds if candidate_inds else []}")
+    _print_top_scores("ECG", ecg_inds, ecg_scores)
+    _print_top_scores("EOG", eog_inds, eog_scores)
+    _print_top_scores("Muscle", muscle_inds, muscle_scores)
+
+    # ---- g) Interactive manual review ----
+    try:
+        if candidate_inds:
+            print("  Opening interactive topomaps for candidate ICs...")
+            ica.plot_components(picks=candidate_inds, show=True)
+
+            print("  Opening interactive IC properties for candidate ICs (one-by-one)...")
+            for ic in candidate_inds:
+                ica.plot_properties(raw_ica, picks=[ic], show=True)
+
+            print("  Opening interactive source traces for candidate ICs...")
+            ica.plot_sources(raw_ica, picks=candidate_inds, show=True)
+        else:
+            print("  No auto-detected candidates")
+            print("  Opening interactive topomaps for all ICs...")
+            ica.plot_components(show=True)
+
+        # Ensure figures remain open for local inspection before prompt.
+        plt.show(block=True)
+    except Exception as exc:
+        plt.close('all')
+        raise RuntimeError(
+            f"Mandatory ICA interactive plotting failed; aborting file. Details: {exc}"
+        ) from exc
+
+    # ---- h) Manual exclusion prompt and apply ----
+    n_components_fitted = int(ica.n_components_)
+    manual_exclude = prompt_manual_ica_exclude(candidate_inds, n_components_fitted)
+    ica.exclude = manual_exclude
+    print(f"  Final manual ICA exclusions ({len(ica.exclude)}): {ica.exclude}")
+
+    # Close all open figures before moving to the next file.
+    plt.close('all')
+
+    # ica.apply modifies only the EEG channels that ICA was fit on;
+    # ECG / GSR / Respiration channels are left untouched.
+    ica.apply(raw)
+    print("  ICA applied to main raw (EEG channels only), after manual confirmation")
+    return ica, expected_rank, computed_rank_val, n_interpolated
+
+
+# ============================================================================
+# 10. INTERPOLATE BAD CHANNELS (before ICA)
+# ============================================================================
+def interpolate_bad_channels(raw, bad_channels):
+    """Interpolate previously marked bad EEG channels (spherical spline).
+
+    Called BEFORE ICA in this pipeline. raw.info['bads'] is set to the
+    original bad list, interpolation is applied, then raw.info['bads'] is
+    cleared so ICA can use the interpolated channels.
+    """
+    if not bad_channels:
+        print("  No bad channels to interpolate")
+        return
+
+    raw.info['bads'] = list(bad_channels)
+    print(f"  Interpolating {len(bad_channels)} channel(s): {bad_channels}")
+    raw.interpolate_bads(reset_bads=True)
+    print("  Interpolation done; raw.info['bads'] cleared")
+
+
+# ============================================================================
+# 11. AVERAGE REFERENCE (before ICA)
+# ============================================================================
+def apply_average_reference(raw):
+    """Apply average EEG re-reference directly (not as a projection).
+
+    In this pipeline, average reference is applied BEFORE ICA.
+    """
+    raw.set_eeg_reference("average", projection=False)
+    print("  Average EEG reference applied")
+
+
+# ============================================================================
+# FILE-LEVEL PIPELINE
+# ============================================================================
+def preprocess_file(edf_file_path, output_folder):
+    """Run the full preprocessing pipeline on one BIDS EDF run.
+
+    Saves:
+      - <stem>_desc-preprocessed_eeg.fif  (multimodal cleaned Raw)
+      - <stem>_desc-preprocessed_ica.fif  (ICA solution)
+    """
+    edf_path = Path(edf_file_path)
+    filename = edf_path.name
+    print(f"\n{'='*70}")
+    print(f"Processing: {filename}")
+    print(f"{'='*70}")
+
+    try:
+        # 1-2. Load EDF run and sidecars, assign names/types from BIDS sidecars
+        print("1. Loading EDF run + BIDS sidecars...")
+        raw, run_meta, events_df = load_multimodal_raw(edf_path)
+
+        # 3-4. Rename FP -> Fp and set standard 10-20 montage
+        print("2. Setting EEG montage (standard 10-20)...")
+        set_eeg_montage(raw)
+
+        # 5. Drop A1/A2 — ear references without scalp positions
+        print("3. Dropping A1/A2 ear-reference channels...")
+        drop_ear_channels(raw)
+
+        # 6. Keep only one good ECG channel and one good GSR channel
+        print("4. Selecting best ECG and GSR channels...")
+        retained_ecg, dropped_ecg = select_best_ecg_channel(raw)
+        retained_gsr, dropped_gsr = select_best_gsr_channel(raw)
+
+        # 7. Continuous-recording filtering per modality
+        print("5. Filtering continuous recording (pre-block extraction)...")
+        filter_continuous_raw(raw)
+
+        # 8-10. Task-only block extraction with padding and merging
+        subj = next(p for p in edf_path.parts if p.startswith('sub-'))
+        sess = next(p for p in edf_path.parts if p.startswith('ses-'))
+        intervals, block_method, task, task_spec = build_keep_intervals(
+            events_df, raw, subj, sess, run_meta['stem']
+        )
+        pad_samp = int(round(2.0 * raw.info['sfreq']))
+        n_times = raw.n_times
+        padded = []
+        for start, end in intervals:
+            start = max(0, start - pad_samp)
+            end = min(n_times - 1, end + pad_samp)
+            padded.append((start, end))
+
+        merged_intervals = merge_intervals(padded)
+        if not merged_intervals:
+            raise ValueError(f"No valid task intervals after merging for {filename}")
+
+        raw_task = concatenate_intervals(raw, merged_intervals)
+        n_intervals_kept = len(merged_intervals)
+
+        # 11. Detect bad EEG channels on task-only data
+        print("6. Detecting bad EEG channels (task-only)...")
+        original_bad_channels = detect_bad_eeg_channels(
+            raw_task, pre_marked_bad=run_meta['bids_marked_bad']
+        )
+
+        # 12. Interpolate bad EEG channels
+        print("7. Interpolating bad EEG channels (task-only)...")
+        interpolate_bad_channels(raw_task, original_bad_channels)
+
+        # 13. Apply average EEG reference
+        print("8. Applying average EEG re-reference (task-only)...")
+        apply_average_reference(raw_task)
+
+        # 14-18. ICA pipeline on task-only data
+        print("9. Running ICA pipeline (task-only)...")
+        ica, expected_rank, computed_rank, n_interpolated = run_ica_pipeline(
+            raw_task, original_bad_channels, retained_ecg
+        )
+
+        # 19. Save
+        print("10. Saving...")
+        n_eeg = len(mne.pick_types(raw_task.info, eeg=True, exclude=[]))
+        n_ecg = len(_get_channels_by_type(raw_task, 'ecg'))
+        n_gsr = len(_get_channels_by_type(raw_task, 'gsr'))
+        n_resp = len(_get_channels_by_type(raw_task, 'resp'))
+        ica_excl = ica.exclude if ica is not None else []
+
+        color_version = None
+        if task_spec and isinstance(task_spec, dict):
+            color_version = task_spec.get('color_version', None)
+        color_note = ""
+        if task == 'color' and color_version:
+            color_note = f"Color version: {color_version}. "
+
+        raw_task.info['description'] = (
+            f"Preprocessed BIDS EDF multimodal run. "
+            f"Source run: {run_meta['source_run']}. "
+            f"Block extraction: {block_method}; intervals kept after merging: "
+            f"{n_intervals_kept}. "
+            f"ECG retained: {retained_ecg if retained_ecg else 'none'}. "
+            f"GSR retained: {retained_gsr if retained_gsr else 'none'}. "
+            f"channels.tsv bad channels ({len(run_meta['bids_marked_bad'])}): "
+            f"{run_meta['bids_marked_bad'] if run_meta['bids_marked_bad'] else 'none'}. "
+            f"Dropped: A1, A2 (ear references, no scalp positions). "
+            f"FP1/FP2/FPz renamed to Fp1/Fp2/Fpz (MNE convention). "
+            f"Original bad EEG channels detected ({len(original_bad_channels)}): "
+            f"{original_bad_channels if original_bad_channels else 'none'}. "
+            f"Interpolated EEG channels: {n_interpolated}. "
+            f"Average reference applied before ICA. "
+            f"ICA expected_rank={expected_rank}, computed_rank={computed_rank}. "
+            f"ICA manually reviewed; components excluded ({len(ica_excl)}): {ica_excl}. "
+            f"Filters — EEG: 0.5-40 Hz; ECG: 0.5-40 Hz; "
+            f"GSR: low-pass 5 Hz; Resp: low-pass 2 Hz; "
+            f"ICA copy EEG high-pass 1 Hz. "
+            f"GSR/Resp were not recentered. "
+            f"Final padded/merged extraction intervals saved to JSON sidecar. "
+            f"{color_note}"
+            f"Layout: {n_eeg} EEG, {n_ecg} ECG, {n_gsr} GSR, {n_resp} Resp."
+        )
+
+        # Mirror BIDS hierarchy under output root: sub-xxx/ses-yyy/eeg/
+        try:
+            subj = next(p for p in edf_path.parts if p.startswith('sub-'))
+            sess = next(p for p in edf_path.parts if p.startswith('ses-'))
+        except StopIteration:
+            raise ValueError(f"Could not infer sub-/ses- from path: {edf_path}")
+
+        out_dir = Path(output_folder) / subj / sess / 'eeg'
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        out_base = run_meta['stem']
+        out_path = out_dir / f"{out_base}_desc-preprocessed_eeg.fif"
+        raw_task.save(str(out_path), fmt='single', overwrite=True)
+        print(f"   ✓ Raw saved:  {out_path}")
+
+        intervals_path = out_dir / f"{out_base}_desc-keptintervals_samples.json"
+        interval_payload = {
+            'source_run': run_meta['source_run'],
+            'block_method': block_method,
+            'merged_intervals_samples': merged_intervals,
+            'pad_seconds': 2.0,
+            'sfreq': float(raw.info['sfreq']),
+        }
+        with open(intervals_path, 'w', encoding='utf-8') as f:
+            json.dump(interval_payload, f, indent=2)
+        print(f"   ✓ Intervals saved: {intervals_path}")
+
+        if ica is not None:
+            ica_path = out_dir / f"{out_base}_desc-preprocessed_ica.fif"
+            ica.save(str(ica_path), overwrite=True)
+            print(f"   ✓ ICA saved:  {ica_path}")
+
+        print(f"   Channels ({len(raw_task.ch_names)}): {raw_task.ch_names}")
+        print(f"   Samples: {raw_task.n_times}")
+        print(f"{'='*70}\n")
+        return True
+
+    except Exception as e:
+        print(f"✗ ERROR processing {filename}: {e}")
+        import traceback
+        traceback.print_exc()
+        return False
+    finally:
+        plt.close('all')
+
+
+# ============================================================================
+# BATCH PROCESSING
+# ============================================================================
+def process_all_participants(base_folder, output_parent_folder):
+    """Process every BIDS EDF run under sub-*/ses-*/eeg/*_eeg.edf."""
+    print(f"\n{'='*80}")
+    print("PREPROCESSING PIPELINE")
+    print(f"{'='*80}")
+    print(f"Data folder:   {base_folder}")
+    print(f"Output folder: {output_parent_folder}\n")
+
+    try:
+        participant_dirs = sorted(
+            d.name for d in Path(base_folder).glob('sub-*') if d.is_dir()
+        )
+    except Exception as e:
+        print(f"✗ Cannot read participant folders: {e}")
+        return
+
+    if not participant_dirs:
+        print("✗ No participant folders found")
+        return
+
+    print(f"Found {len(participant_dirs)} participant(s): "
+          f"{', '.join(participant_dirs)}")
+    print("Skipping participant 006 (only one session for now)\n")
+
+    total_ok, total_fail = 0, 0
+    included_count = 0
+
+    for pid in participant_dirs:
+        if pid == "sub-006":
+            print("[sub-006] skipped (only one session for now)")
+            continue
+
+        included_count += 1
+        sub_path = Path(base_folder) / pid
+        ses_dirs = sorted([d for d in sub_path.glob('ses-*') if d.is_dir()])
+        if not ses_dirs:
+            print(f"[{pid}] ⊘ No session folders\n")
+            continue
+
+        for ses_dir in ses_dirs:
+            eeg_dir = ses_dir / 'eeg'
+            if not eeg_dir.is_dir():
+                print(f"[{pid} {ses_dir.name}] ⊘ No eeg folder")
+                continue
+
+            files = sorted(eeg_dir.glob('*_eeg.edf'))
+            if not files:
+                print(f"[{pid} {ses_dir.name}] ⊘ No *_eeg.edf files")
+                continue
+
+            print(f"[{pid} {ses_dir.name}] {len(files)} run(s)")
+            for f in files:
+                if preprocess_file(str(f), output_parent_folder):
+                    total_ok += 1
+                else:
+                    total_fail += 1
+
+    print(f"\n{'='*80}")
+    print("SUMMARY")
+    print(f"{'='*80}")
+    print(f"Participants found:    {len(participant_dirs)}")
+    print(f"Participants included: {included_count}")
+    print(f"Processed:    {total_ok}")
+    print(f"Failed:       {total_fail}")
+    print(f"{'='*80}\n")
+
+
+# ============================================================================
+# MAIN
+# ============================================================================
+if __name__ == "__main__":
+    data_folder = r"C:\Users\USER\Desktop\thesis\Anaysis\Data_CogLoad\Subjects\bids_edf"
+    output_folder = r"C:\Users\USER\Desktop\thesis\Anaysis\Data_CogLoad\preprocessed_data"
+
+    if not os.path.isdir(data_folder):
+        print(f"✗ Data folder not found: {data_folder}")
+        exit(1)
+
+    os.makedirs(output_folder, exist_ok=True)
+    process_all_participants(data_folder, output_folder)

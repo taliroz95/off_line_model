@@ -1,0 +1,18 @@
+# --- Whitelist strategy ---------------------------------------------------
+# This project sits alongside large generated outputs (CSV/PNG/NPZ/DOCX),
+# human-subject EEG data, and a local virtualenv. To be safe, ignore
+# EVERYTHING by default and then explicitly allow only source code and docs.
+# NOTE: gitignore has no inline comments, so keep patterns on their own line.
+
+# Ignore all files and directories at the repo root by default...
+/*
+
+# ...but keep source code and docs:
+!/.gitignore
+!/README.md
+!/*.py
+!/*.md
+
+# Never track Python caches even if the rules above change
+__pycache__/
+*.pyc
