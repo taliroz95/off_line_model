@@ -577,7 +577,7 @@ def _welch_bandpowers(seg, fs300):
             m = (freqs >= lo) & (freqs <= hi)
         else:                                     # theta/alpha/low_beta half-open [lo, hi) (no double count)
             m = (freqs >= lo) & (freqs < hi)
-        out[name] = float(np.trapz(pxx[m], freqs[m])) if m.any() else np.nan
+        out[name] = float(np.trapezoid(pxx[m], freqs[m])) if m.any() else np.nan
     return out
 
 
@@ -746,7 +746,7 @@ def extract_eda_features(raw, win_rows, segments):
         f["eda_scr_mean_amplitude_raw_S"] = float(np.mean(amps)) if cnt > 0 and amps.size else 0.0
         f["eda_scr_summed_amplitude_raw_S"] = float(np.sum(amps)) if cnt > 0 and amps.size else 0.0
         if ph.size and np.isfinite(ph).all():        # AUC from a finite phasic signal; NaN if not finite
-            f["eda_positive_phasic_auc_raw_S_sec"] = float(np.trapz(np.clip(ph, 0, None), dx=1.0 / fs))
+            f["eda_positive_phasic_auc_raw_S_sec"] = float(np.trapezoid(np.clip(ph, 0, None), dx=1.0 / fs))
         else:
             f["eda_positive_phasic_auc_raw_S_sec"] = np.nan
         out[wi] = f
